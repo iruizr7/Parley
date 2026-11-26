@@ -1,4 +1,4 @@
-//! Keeps Parley's launcher icon from being mistaken for KDE's Parley.
+//! Registers the icon used by the desktop shell to represent Parley's windows.
 //!
 //! KDE ships an unrelated vocabulary trainer called Parley, and the Breeze
 //! icon theme has an icon named `parley` for it. AppImage integrators such
@@ -6,33 +6,45 @@
 //! launchers (Plasma's AppGrid) resolve that by its base name through the
 //! icon theme first — so Parley showed KDE Parley's icon.
 //!
-//! At startup this installs the app icon under the app ID in the user's
-//! hicolor theme, and repoints any of Parley's own launcher entries
-//! (recognised by `StartupWMClass`) whose icon is named `parley` at that ID.
-//! Integrators rewrite the entry on every update, so it runs every launch;
-//! both steps are no-ops once things are right. Failures are logged and
-//! otherwise ignored.
+//! Wayland shells look up the window's app ID as a desktop file name. A
+//! direct launch (e.g. from Cargo or an unintegrated AppImage) may lack that
+//! file. Register a fallback before opening the first window, and repair
+//! conflicting icons in any existing user launchers.
 
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const APP_ID: &str = "io.github.hankanman.Parley";
+use parley_core::paths::APP_IDENTIFIER as APP_ID;
+
 const ICON_PNG: &[u8] = include_bytes!("../packaging/linux/icon.png");
+const DESKTOP_ENTRY: &str = include_str!("../packaging/linux/parley.desktop");
 const ICON_LINE: &str = "Icon=io.github.hankanman.Parley";
 const WM_CLASS_LINE: &str = "StartupWMClass=io.github.hankanman.Parley";
 
-/// Run the fix-up on a background thread (plain file I/O, off the UI).
-pub fn spawn() {
+pub fn register() {
     let Some(data_dir) = dirs::data_dir() else {
         return;
     };
+    if let Err(error) = install_icon(&data_dir).and_then(|()| {
+        let search_dirs = env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty());
+        let search_dirs = search_dirs
+            .as_deref()
+            .unwrap_or("/usr/local/share:/usr/share".as_ref());
+        let executable = env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .map_or_else(env::current_exe, Ok)?;
+        ensure_window_entry(&data_dir, env::split_paths(search_dirs), &executable)
+    }) {
+        log::warn!("desktop icon: failed to register the window icon: {error}");
+    }
+
+    // AppImage integrators may rewrite their own launchers on updates.
     let spawned = std::thread::Builder::new()
         .name("desktop-icon".into())
         .spawn(move || {
-            if let Err(e) = install_icon(&data_dir) {
-                log::warn!("desktop icon: failed to install the app icon: {}", e);
-            }
             if let Err(e) = fix_launcher_entries(&data_dir.join("applications")) {
                 log::warn!("desktop icon: failed to check launcher entries: {}", e);
             }
@@ -40,6 +52,46 @@ pub fn spawn() {
     if let Err(e) = spawned {
         log::warn!("desktop icon: failed to start: {}", e);
     }
+}
+
+fn ensure_window_entry(
+    data_dir: &Path,
+    search_dirs: impl IntoIterator<Item = PathBuf>,
+    executable: &Path,
+) -> io::Result<()> {
+    let file_name = format!("{APP_ID}.desktop");
+    let entry = data_dir.join("applications").join(&file_name);
+    if entry.symlink_metadata().is_ok()
+        || search_dirs
+            .into_iter()
+            .any(|dir| dir.is_absolute() && dir.join("applications").join(&file_name).is_file())
+    {
+        return Ok(());
+    }
+
+    let executable = executable
+        .to_str()
+        .filter(|path| !path.contains(['\n', '\r', '=']))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported desktop executable path",
+            )
+        })?;
+    // Exec quoting is applied after desktop-entry string unescaping.
+    let quoted = executable
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#)
+        .replace('$', r"\$")
+        .replace('`', r"\`")
+        .replace('%', "%%")
+        .replace('\\', r"\\");
+    let contents = DESKTOP_ENTRY.replace("Exec=parley\n", &format!("Exec=\"{quoted}\"\n"));
+    let contents = format!("{}\nNoDisplay=true\n", contents.trim_end());
+    fs::create_dir_all(data_dir.join("applications"))?;
+    write_atomically(&entry, contents.as_bytes())?;
+    log::info!("desktop icon: registered {}", entry.display());
+    Ok(())
 }
 
 /// Write the app icon to `<data>/icons/hicolor/512x512/apps/<APP_ID>.png`
@@ -126,8 +178,12 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collides, fix_desktop_entry, fix_launcher_entries, install_icon, APP_ID, ICON_PNG};
+    use super::{
+        APP_ID, ICON_PNG, collides, ensure_window_entry, fix_desktop_entry, fix_launcher_entries,
+        install_icon,
+    };
     use std::fs;
+    use std::path::Path;
 
     const GEAR_LEVER_ENTRY: &str = "[Desktop Entry]\n\
         Type=Application\n\
@@ -141,7 +197,9 @@ mod tests {
         let fixed = fix_desktop_entry(GEAR_LEVER_ENTRY).expect("should be rewritten");
         assert!(fixed.contains("\nIcon=io.github.hankanman.Parley\n"));
         assert!(!fixed.contains(".icons/parley"));
-        assert!(fixed.contains("Exec=env DESKTOPINTEGRATION=1 /home/u/AppImages/parley.appimage\n"));
+        assert!(
+            fixed.contains("Exec=env DESKTOPINTEGRATION=1 /home/u/AppImages/parley.appimage\n")
+        );
         assert!(fixed.ends_with('\n'));
     }
 
@@ -176,9 +234,39 @@ mod tests {
 
         let fixed = fs::read_to_string(apps.join("parley.desktop")).unwrap();
         assert!(fixed.contains("\nIcon=io.github.hankanman.Parley\n"));
-        assert_eq!(fs::read_to_string(apps.join("other.desktop")).unwrap(), other);
+        assert_eq!(
+            fs::read_to_string(apps.join("other.desktop")).unwrap(),
+            other
+        );
         let icon = dir.join(format!("icons/hicolor/512x512/apps/{APP_ID}.png"));
         assert_eq!(fs::read(icon).unwrap(), ICON_PNG);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_launch_registers_the_desktop_id_without_replacing_installed_entries() {
+        let dir = std::env::temp_dir().join(format!("parley-window-entry-{}", std::process::id()));
+        let user = dir.join("user");
+        let system = dir.join("system");
+        let file_name = format!("applications/{APP_ID}.desktop");
+        let entry = user.join(&file_name);
+        let installed = system.join(&file_name);
+        let executable = Path::new("/example/Local Build/parley");
+
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "existing installation").unwrap();
+        ensure_window_entry(&user, [system.clone()], executable).unwrap();
+        assert!(!entry.exists());
+
+        fs::remove_file(installed).unwrap();
+        ensure_window_entry(&user, [system.clone()], executable).unwrap();
+        let contents = fs::read_to_string(&entry).unwrap();
+        assert!(contents.contains(&format!("\nIcon={APP_ID}\n")));
+        assert!(contents.contains("\nExec=\"/example/Local Build/parley\"\n"));
+        assert!(contents.contains("\nNoDisplay=true\n"));
+
+        ensure_window_entry(&user, [system], Path::new("/example/Another Build/parley")).unwrap();
+        assert_eq!(fs::read_to_string(&entry).unwrap(), contents);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

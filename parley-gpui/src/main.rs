@@ -74,7 +74,7 @@ fn main() {
     // the pool), then background init with the pool.
     bootstrap::init_paths();
     parley_core::mcp_config::record_appimage_path();
-    desktop_icon::spawn();
+    desktop_icon::register();
     let db = match io.block_on(bootstrap::prepare_database()) {
         Ok(StartupOutcome::Initialized(db)) => Some(db),
         Ok(StartupOutcome::FirstLaunch) => {
